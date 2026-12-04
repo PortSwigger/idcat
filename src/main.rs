@@ -14,10 +14,10 @@ mod service;
 mod signer;
 mod webhook;
 
-use crate::config::{Config, GithubAppConfig};
+use crate::config::Config;
 use crate::error::AppError;
 use crate::github::{InstallationTarget, InstallationTokenResponse};
-use crate::service::{AppState, TokenScope, build_app_state};
+use crate::service::{AppState, build_app_state};
 use anyhow::Context;
 use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Path, State};
@@ -388,14 +388,7 @@ async fn create_installation_token_for_repo(
     headers: &HeaderMap,
 ) -> Result<InstallationTokenResponse, AppError> {
     let target = InstallationTarget::Repository(repo.to_string());
-    create_installation_token(
-        github_app_name,
-        &target,
-        state,
-        headers,
-        |github_app, bearer| state.authorize_github_app(github_app, repo, bearer),
-    )
-    .await
+    create_installation_token(github_app_name, &target, state, headers).await
 }
 
 async fn create_installation_token_for_owner(
@@ -405,14 +398,7 @@ async fn create_installation_token_for_owner(
     headers: &HeaderMap,
 ) -> Result<InstallationTokenResponse, AppError> {
     let target = InstallationTarget::Owner(owner.to_string());
-    create_installation_token(
-        github_app_name,
-        &target,
-        state,
-        headers,
-        |github_app, bearer| state.authorize_owner(github_app, owner, bearer),
-    )
-    .await
+    create_installation_token(github_app_name, &target, state, headers).await
 }
 
 async fn create_installation_token(
@@ -420,7 +406,6 @@ async fn create_installation_token(
     target: &InstallationTarget,
     state: &AppState,
     headers: &HeaderMap,
-    authorize: impl FnOnce(&GithubAppConfig, Option<&str>) -> Result<TokenScope, AppError>,
 ) -> Result<InstallationTokenResponse, AppError> {
     debug!(github_app = %github_app_name, target = %target, "installation token flow started");
     let bearer_token = match extract_bearer_token(headers) {
@@ -441,7 +426,22 @@ async fn create_installation_token(
     };
     debug!(github_app = %github_app_name, target = %target, "selecting GitHub App config");
     let github_app = state.github_app(github_app_name)?;
-    let token_scope = authorize(github_app, bearer_token.as_deref())?;
+    let auth_state = state.clone();
+    let app = github_app.clone();
+    let auth_target = target.clone();
+    let span = tracing::Span::current();
+    let token_scope = tokio::task::spawn_blocking(move || {
+        span.in_scope(|| match auth_target {
+            InstallationTarget::Repository(repo) => {
+                auth_state.authorize_github_app(&app, &repo, bearer_token.as_deref())
+            }
+            InstallationTarget::Owner(owner) => {
+                auth_state.authorize_owner(&app, &owner, bearer_token.as_deref())
+            }
+        })
+    })
+    .await
+    .context("authorization worker failed")??;
     debug!(github_app = %github_app_name, target = %target, secret_key = %github_app.secret_key, key_source = ?state.key_source, ?token_scope, "preparing GitHub App signer");
     let signer = state.signer(&github_app.secret_key)?;
     debug!(github_app = %github_app_name, target = %target, ?token_scope, "requesting GitHub installation access token");

@@ -10,7 +10,8 @@ use crate::github::GithubClient;
 use crate::nats::WebhookPublisher;
 use crate::secret::FilePrivateKeyStore;
 use crate::signer::{LocalSigner, Signer};
-use std::collections::BTreeMap;
+use serde::Deserialize;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
@@ -99,31 +100,19 @@ impl AppState {
         repo: &str,
         bearer_token: Option<&str>,
     ) -> Result<TokenScope, AppError> {
-        if !self.token_validator.auth_enabled() {
+        let Some(mut roles) = self.token_validator.for_request(bearer_token)? else {
             debug!(
                 github_app = %github_app.name,
                 repo = %repo,
                 "skipping authorization because auth is disabled"
             );
             return Ok(TokenScope::broad());
-        }
-        let bearer_token = bearer_token
-            .ok_or_else(|| AppError::Unauthorized("missing Authorization header".to_string()))?;
-        let matching_roles = self.token_validator.validate(bearer_token);
-        debug!(
-            github_app = %github_app.name,
-            repo = %repo,
-            ?matching_roles,
-            allowed_roles = ?github_app.allowed_roles,
-            "matched roles for source token"
-        );
-        let allowed_role_match = matching_roles.iter().any(|role| {
-            github_app
-                .allowed_roles
-                .iter()
-                .any(|allowed| allowed == role)
-        });
-        if allowed_role_match {
+        };
+        if github_app
+            .allowed_roles
+            .iter()
+            .any(|role| roles.claims(role).is_some())
+        {
             return Ok(TokenScope::broad());
         }
         let installation_policy_match =
@@ -135,10 +124,9 @@ impl AppState {
                             .repositories
                             .iter()
                             .any(|repository| wildmatch::WildMatch::new(repository).matches(repo))
-                        && self.token_validator.validate_role_with_claims(
+                        && roles.matches_policy(
                             &installation_policy.role,
                             &claims_for_request(installation_policy, repo),
-                            bearer_token,
                         )
                 });
         if let Some(installation_policy) = installation_policy_match {
@@ -164,31 +152,19 @@ impl AppState {
         owner: &str,
         bearer_token: Option<&str>,
     ) -> Result<TokenScope, AppError> {
-        if !self.token_validator.auth_enabled() {
+        let Some(mut roles) = self.token_validator.for_request(bearer_token)? else {
             debug!(
                 github_app = %github_app.name,
                 owner = %owner,
                 "skipping authorization because auth is disabled"
             );
             return Ok(TokenScope::broad());
-        }
-        let bearer_token = bearer_token
-            .ok_or_else(|| AppError::Unauthorized("missing Authorization header".to_string()))?;
-        let matching_roles = self.token_validator.validate(bearer_token);
-        debug!(
-            github_app = %github_app.name,
-            owner = %owner,
-            ?matching_roles,
-            allowed_roles = ?github_app.allowed_roles,
-            "matched roles for source token"
-        );
-        let allowed_role_match = matching_roles.iter().any(|role| {
-            github_app
-                .allowed_roles
-                .iter()
-                .any(|allowed| allowed == role)
-        });
-        if allowed_role_match {
+        };
+        if github_app
+            .allowed_roles
+            .iter()
+            .any(|role| roles.claims(role).is_some())
+        {
             return Ok(TokenScope::broad());
         }
         let owner_policy_match = self.owner_policies.iter().find(|owner_policy| {
@@ -197,10 +173,9 @@ impl AppState {
                     .owners
                     .iter()
                     .any(|pattern| wildmatch::WildMatch::new(pattern).matches(owner))
-                && self.token_validator.validate_role_with_claims(
+                && roles.matches_policy(
                     &owner_policy.role,
                     &claims_for_owner_request(owner_policy, owner),
-                    bearer_token,
                 )
         });
         if let Some(owner_policy) = owner_policy_match {
@@ -272,7 +247,7 @@ fn claims_for_owner_request(
 
 #[derive(Clone)]
 pub struct TokenValidator {
-    inner: Option<authzoo::TokenValidator>,
+    inner: Option<Arc<authzoo::TokenValidator>>,
 }
 
 impl TokenValidator {
@@ -280,44 +255,85 @@ impl TokenValidator {
         let inner = if disable_auth {
             None
         } else {
-            Some(authzoo::TokenValidator::new(roles)?)
+            Some(Arc::new(authzoo::TokenValidator::new(roles)?))
         };
         Ok(Self { inner })
     }
 
-    pub fn validate(&self, bearer_token: &str) -> Vec<String> {
-        match &self.inner {
-            Some(validator) => validator.validate(bearer_token),
-            None => Vec::new(),
-        }
-    }
+    fn for_request<'a>(
+        &'a self,
+        token: Option<&'a str>,
+    ) -> Result<Option<RequestRoles<'a>>, AppError> {
+        let Some(validator) = self.inner.as_deref() else {
+            return Ok(None);
+        };
+        let token =
+            token.ok_or_else(|| AppError::Unauthorized("missing Authorization header".into()))?;
 
-    pub fn validate_role_with_claims(
-        &self,
-        role_name: &str,
-        required_claims: &BTreeMap<String, authzoo::ClaimRequirement>,
-        bearer_token: &str,
-    ) -> bool {
-        let Some(validator) = &self.inner else {
-            return false;
-        };
-        let Some(role) = validator.roles().get(role_name) else {
-            return false;
-        };
-        let mut role = role.clone();
-        role.claims.extend(required_claims.clone());
-        authzoo::TokenValidator::new(vec![role])
-            .map(|validator| {
-                validator
-                    .validate(bearer_token)
-                    .iter()
-                    .any(|role| role == role_name)
-            })
-            .unwrap_or(false)
+        #[derive(Deserialize)]
+        struct IssuerHint {
+            iss: String,
+        }
+
+        let issuer = jsonwebtoken::dangerous::insecure_decode_claims::<IssuerHint>(token)
+            .ok()
+            .map(|hint| hint.iss);
+        Ok(Some(RequestRoles {
+            validator,
+            token,
+            issuer,
+            verified: BTreeMap::new(),
+        }))
     }
 
     pub fn auth_enabled(&self) -> bool {
         self.inner.is_some()
+    }
+}
+
+struct RequestRoles<'a> {
+    validator: &'a authzoo::TokenValidator,
+    token: &'a str,
+    issuer: Option<String>,
+    verified: BTreeMap<&'a str, authzoo::ValidatedClaims>,
+}
+
+impl RequestRoles<'_> {
+    fn matches_policy(
+        &mut self,
+        role: &str,
+        required: &BTreeMap<String, authzoo::ClaimRequirement>,
+    ) -> bool {
+        self.claims(role).is_some_and(|claims| {
+            claims
+                .require_claims(required)
+                .inspect_err(|error| debug!(role, %error, "source token did not match policy"))
+                .is_ok()
+        })
+    }
+
+    fn claims(&mut self, name: &str) -> Option<&authzoo::ValidatedClaims> {
+        let role = self.validator.roles().get(name)?;
+        if self
+            .issuer
+            .as_ref()
+            .is_some_and(|issuer| issuer != &role.issuer)
+        {
+            return None;
+        }
+        match self.verified.entry(&role.name) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let claims = self
+                    .validator
+                    .validate_for_role(name, self.token)
+                    .inspect_err(
+                        |error| debug!(role = name, %error, "source token did not match role"),
+                    )
+                    .ok()?;
+                Some(entry.insert(claims))
+            }
+        }
     }
 }
 
@@ -467,6 +483,168 @@ mod tests {
             .authorize_github_app(&github_app, "myorg/alfa", None)
             .unwrap_err();
         assert!(matches!(error, AppError::Unauthorized(_)));
+    }
+
+    #[tokio::test]
+    async fn reuses_verified_claims_and_checks_alternative_roles() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if std::env::var_os("IDCAT_TEST_LOOPBACK_CHILD").is_none() {
+            const TEST: &str =
+                "service::tests::reuses_verified_claims_and_checks_alternative_roles";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--format=pretty", "--color=never"])
+                .env("IDCAT_TEST_LOOPBACK_CHILD", "1")
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let passed = format!("test {TEST} ... ok");
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == passed),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discoveries = Arc::new(AtomicUsize::new(0));
+        let count = discoveries.clone();
+        let jwks_uri = format!("{issuer}/keys");
+        let server = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({ "jwks_uri": jwks_uri }))
+                }),
+            )
+            .route(
+                "/keys",
+                get(|| async {
+                    Json(json!({ "keys": [{ "kty": "oct", "alg": "HS256", "k": "c2VjcmV0" }] }))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+
+        tokio::task::spawn_blocking(move || {
+            let role = authzoo::RoleConfig {
+                issuer: issuer.clone(),
+                validation_key: None,
+                ..github_workflow_role()
+            };
+            let static_role = authzoo::RoleConfig {
+                name: "static".into(),
+                validation_key: Some("other-key".into()),
+                ..role.clone()
+            };
+            let mut read = workflow_self_scoping_policy();
+            read.permissions.insert("contents".into(), "read".into());
+            let mut earlier = read.clone();
+            earlier
+                .required_claims
+                .insert("job".into(), authzoo::ClaimRequirement::equals("publish"));
+            earlier
+                .permissions
+                .insert("contents".into(), "write".into());
+            let mut state = test_state_with_installation_policies(Vec::new(), vec![earlier, read]);
+            state.token_validator = TokenValidator::new(vec![role, static_role], false).unwrap();
+            let mut app = default_github_app();
+            let claims = json!({
+                "iss": issuer, "sub": "build", "aud": "idcat", "exp": 4_102_444_800u64,
+                "repository": "myorg/alfa",
+            });
+            let mut header = Header::new(Algorithm::HS256);
+            let token = encode(&header, &claims, &EncodingKey::from_secret(b"secret")).unwrap();
+            let scope = state
+                .authorize_github_app(&app, "myorg/alfa", Some(&token))
+                .unwrap();
+            assert_eq!(scope.repositories, RepoScope::OnlyRequested);
+            assert_eq!(scope.permissions["contents"], "read");
+            assert_eq!(discoveries.load(Ordering::Relaxed), 1);
+
+            header.kid = Some("static-key".into());
+            let token = encode(&header, &claims, &EncodingKey::from_secret(b"other-key")).unwrap();
+            for names in [["github-workflow", "static"], ["static", "github-workflow"]] {
+                app.allowed_roles = names.map(str::to_owned).into();
+                assert_eq!(
+                    state
+                        .authorize_github_app(&app, "myorg/alfa", Some(&token))
+                        .unwrap(),
+                    super::TokenScope::broad()
+                );
+                assert_eq!(
+                    state.authorize_owner(&app, "myorg", Some(&token)).unwrap(),
+                    super::TokenScope::broad()
+                );
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn owner_policies_check_roles_with_the_same_issuer_independently() {
+        let role = github_workflow_role();
+        let other = authzoo::RoleConfig {
+            name: "other-audience".into(),
+            audience: "elsewhere".into(),
+            ..role.clone()
+        };
+        let policy = packages_owner_policy();
+        let mut earlier = policy.clone();
+        earlier.role = other.name.clone();
+        earlier
+            .permissions
+            .insert("packages".into(), "write".into());
+        let app = default_github_app();
+        let mut state = test_state_with_owner_policies(Vec::new(), vec![earlier, policy]);
+        state.token_validator = TokenValidator::new(vec![other, role], false).unwrap();
+
+        let token = github_workflow_token("myorg/alfa");
+        let scope = state.authorize_owner(&app, "myorg", Some(&token)).unwrap();
+        assert_eq!(scope.permissions["packages"], "read");
+    }
+
+    #[test]
+    fn ambiguous_issuers_use_normal_role_validation() {
+        let role = github_workflow_role();
+        let validator = authzoo::TokenValidator::new(vec![role.clone()]).unwrap();
+        let mut app = default_github_app();
+        app.allowed_roles.push(role.name.clone());
+        let mut state = test_state(Vec::new());
+        state.token_validator = TokenValidator::new(vec![role.clone()], false).unwrap();
+        for issuer in [
+            None,
+            Some(serde_json::json!([role.issuer])),
+            Some(serde_json::json!(["other"])),
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("other")),
+        ] {
+            let mut claims =
+                serde_json::json!({"sub": "build", "aud": "idcat", "exp": 4_102_444_800u64});
+            if let Some(issuer) = issuer {
+                claims["iss"] = issuer;
+            }
+            let token = encode(
+                &Header::new(Algorithm::HS256),
+                &claims,
+                &EncodingKey::from_secret(b"secret"),
+            )
+            .unwrap();
+            let expected = !validator.validate(&token).is_empty();
+            assert_eq!(
+                state.authorize_owner(&app, "myorg", Some(&token)).is_ok(),
+                expected,
+                "{claims}"
+            );
+        }
     }
 
     #[test]

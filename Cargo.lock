@@ -120,9 +120,9 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "authzoo"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21d60099c7c0e46a47c4e570fc28a046f132f04e2c564dc2dd2e35a72bb0334d"
+checksum = "e71dc9463f182fdf1af26ecd0fcf84c14b81420a3e8077dfd105b764461d376b"
 dependencies = [
  "anyhow",
  "jsonwebtoken",
